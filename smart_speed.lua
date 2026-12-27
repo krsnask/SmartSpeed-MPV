@@ -6,7 +6,7 @@ local mp = require "mp"
 
 local NORMAL_SPEED    = 1.0
 local DIALOGUE_SPEED  = 3.0
-local SILENCE_SPEED   = 8.0   -- change to 6.0 if 8x stutters
+local SILENCE_SPEED   = 6.0   -- change to 6.0 if 8x stutters
 local TOGGLE_SPEED    = 2.0
 
 local HEAD_TIME       = 2.0   -- start 3x this many sec before subtitle
