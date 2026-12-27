@@ -4,421 +4,220 @@ local mp = require "mp"
 -- SETTINGS
 ------------------------------------------------------------
 
-local NORMAL_SPEED   = 1.0
-local DIALOGUE_SPEED = 3.0
-local SILENCE_SPEED  = 8.0
+local NORMAL_SPEED    = 1.0
+local DIALOGUE_SPEED  = 3.0
+local SILENCE_SPEED   = 8.0   -- change to 6.0 if 8x stutters
+local TOGGLE_SPEED    = 2.0
 
--- Start 3x this many seconds before subtitle
-local HEAD_TIME = 2.0
+local HEAD_TIME       = 2.0   -- start 3x this many sec before subtitle
+local TAIL_TIME       = 1.0   -- keep 3x this many sec after subtitle
+local MIN_GAP         = 5.0   -- min silence before using 8x
+local CHECK_INTERVAL  = 0.01  -- speed check interval (s)
 
--- Keep 3x this many seconds after subtitle
-local TAIL_TIME = 1.0
+local SPEED_COOLDOWN  = 0.05
+local COOLDOWN_TICKS  = math.ceil(SPEED_COOLDOWN / CHECK_INTERVAL)
 
--- Minimum subtitle gap before using 8x
-local MIN_GAP = 5.0
-
--- Speed check interval
-local CHECK_INTERVAL = 0.01
-
--- B key manual speed
-local TOGGLE_SPEED = 2.0
+local SEEK_TIMEOUT    = 1.0
+local DEBUG           = false
 
 ------------------------------------------------------------
--- VARIABLES
+-- STATE
 ------------------------------------------------------------
 
-local subtitles = {}
+local subtitles        = {}
+local selected_srt     = nil
+local last_speed       = nil
+local tick             = 0
+local last_change_tick = -1000
 
-local selected_srt = nil
+local timer            = nil
+local reload_timer     = nil
+local seek_timer       = nil
+local pending_reload   = false
 
-local last_speed = nil
+local seeking          = false
+local cached_paused    = false
 
-local timer = nil
-local reload_timer = nil
+local toggle_enabled   = false
+local dialogue_locked  = false
+local locked_subtitle  = nil
 
-local toggle_enabled = false
+------------------------------------------------------------
+-- HELPERS
+------------------------------------------------------------
+
+local function log(fmt, ...)
+    if DEBUG then mp.msg.info(string.format(fmt, ...)) end
+end
+
+local function get_time_pos()
+    local t = mp.get_property_number("time-pos")
+    if type(t) ~= "number" then return nil end
+    return t
+end
+
+------------------------------------------------------------
+-- SPEED
+------------------------------------------------------------
+
+local function set_speed(speed)
+    if last_speed == speed then return end
+    if tick - last_change_tick < COOLDOWN_TICKS then return end
+
+    mp.set_property_number("speed", speed)
+    last_speed       = speed
+    last_change_tick = tick
+    log("SmartSpeed: SPEED %.1fx", speed)
+end
+
+local function reset_dialogue_lock()
+    dialogue_locked = false
+    locked_subtitle = nil
+end
+
+------------------------------------------------------------
+-- TIME PARSING
+------------------------------------------------------------
+
+local function parse_time(value)
+    local h, m, s, ms = value:match("(%d+):(%d+):(%d+)[,.](%d+)")
+    if not h then return nil end
+
+    h, m, s, ms = tonumber(h), tonumber(m), tonumber(s), tonumber(ms)
+    local digits = #tostring(ms)
+
+    if     digits == 1 then ms = ms * 100
+    elseif digits == 2 then ms = ms * 10
+    elseif digits >  3 then ms = math.floor(ms / (10 ^ (digits - 3)))
+    end
+
+    return h * 3600 + m * 60 + s + ms / 1000
+end
+
+------------------------------------------------------------
+-- SRT LOADING
+------------------------------------------------------------
+
+local function load_srt(path)
+    if not path then return false end
+
+    local file, err = io.open(path, "rb")
+    if not file then
+        mp.msg.error("SmartSpeed: cannot open SRT: " .. tostring(err))
+        return false
+    end
+
+    local content = file:read("*all")
+    file:close()
+    if not content then return false end
+
+    content = content:gsub("^\239\187\191", "")
+    content = content:gsub("\r\n", "\n"):gsub("\r", "\n")
+
+    local parsed = {}
+    for start_text, stop_text in
+        content:gmatch("(%d+:%d+:%d+[,.]%d+)%s*%-%->%s*(%d+:%d+:%d+[,.]%d+)")
+    do
+        local s = parse_time(start_text)
+        local e = parse_time(stop_text)
+        if s and e and e > s then
+            parsed[#parsed + 1] = { start = s, stop = e }
+        end
+    end
+
+    table.sort(parsed, function(a, b) return a.start < b.start end)
+
+    local clean = {}
+    for _, item in ipairs(parsed) do
+        local prev = clean[#clean]
+        if not prev or item.start >= prev.stop then
+            clean[#clean + 1] = item
+        end
+    end
+
+    if #clean == 0 then
+        mp.msg.error("SmartSpeed: NO SRT TIMINGS FOUND")
+        return false
+    end
+
+    subtitles        = clean
+    selected_srt     = path
+    reset_dialogue_lock()
+    last_speed       = nil
+    last_change_tick = -1000
+
+    mp.msg.info(string.format(
+        "SmartSpeed: Loaded %d subtitles (HEAD %.1fs | TAIL %.1fs)",
+        #subtitles, HEAD_TIME, TAIL_TIME
+    ))
+    return true
+end
+
+------------------------------------------------------------
+-- BINARY SEARCH
+------------------------------------------------------------
+
+local function last_start_le(position)
+    local lo, hi, best = 1, #subtitles, nil
+    while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        if subtitles[mid].start <= position then
+            best = mid
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return best
+end
+
+local function first_start_gt(position)
+    local i = last_start_le(position)
+    if not i then
+        return (#subtitles > 0) and 1 or nil
+    end
+    return (i < #subtitles) and (i + 1) or nil
+end
+
+local function find_active_subtitle(position)
+    local i = last_start_le(position)
+    if i and position < subtitles[i].stop then return i end
+    return nil
+end
+
+local function find_next_subtitle(position)
+    return first_start_gt(position)
+end
+
+local function find_head_subtitle(position)
+    local i = first_start_gt(position)
+    if not i then return nil end
+    local sub = subtitles[i]
+    if position >= sub.start - HEAD_TIME and position < sub.start then
+        return i
+    end
+    return nil
+end
+
+local function find_tail_subtitle(position)
+    local i = last_start_le(position)
+    if not i then return nil end
+    local sub = subtitles[i]
+    if position >= sub.stop and position <= sub.stop + TAIL_TIME then
+        return i
+    end
+    return nil
+end
 
 ------------------------------------------------------------
 -- DIALOGUE LOCK
 ------------------------------------------------------------
 
-local dialogue_locked = false
-local locked_subtitle = nil
-
-------------------------------------------------------------
--- SET SPEED
-------------------------------------------------------------
-
-local function set_speed(speed)
-
-    if last_speed == speed then
-        return
-    end
-
-    mp.set_property_number("speed", speed)
-
-    last_speed = speed
-
-    mp.msg.info(
-        string.format(
-            "SmartSpeed: SPEED %.1fx",
-            speed
-        )
-    )
-
-end
-
-------------------------------------------------------------
--- RESET DIALOGUE LOCK
-------------------------------------------------------------
-
-local function reset_dialogue_lock()
-
-    dialogue_locked = false
-    locked_subtitle = nil
-
-end
-
-------------------------------------------------------------
--- PARSE SRT TIME
-------------------------------------------------------------
-
-local function parse_time(value)
-
-    local h, m, s, ms =
-        value:match(
-            "(%d+):(%d+):(%d+)[,.](%d+)"
-        )
-
-    if not h then
-        return nil
-    end
-
-    h = tonumber(h)
-    m = tonumber(m)
-    s = tonumber(s)
-    ms = tonumber(ms)
-
-    local digits = #tostring(ms)
-
-    if digits == 1 then
-        ms = ms * 100
-
-    elseif digits == 2 then
-        ms = ms * 10
-
-    elseif digits > 3 then
-        ms =
-            math.floor(
-                ms /
-                (10 ^ (digits - 3))
-            )
-    end
-
-    return
-        h * 3600 +
-        m * 60 +
-        s +
-        ms / 1000
-
-end
-
-------------------------------------------------------------
--- LOAD SRT
-------------------------------------------------------------
-
-local function load_srt(path)
-
-    if not path then
-        return false
-    end
-
-    local file, err =
-        io.open(path, "rb")
-
-    if not file then
-
-        mp.msg.error(
-            "SmartSpeed: cannot open SRT: "
-            .. tostring(err)
-        )
-
-        return false
-    end
-
-    local content =
-        file:read("*all")
-
-    file:close()
-
-    if not content then
-        return false
-    end
-
-    -- Remove UTF-8 BOM
-    content =
-        content:gsub(
-            "^\239\187\191",
-            ""
-        )
-
-    -- Normalize line endings
-    content =
-        content:gsub(
-            "\r\n",
-            "\n"
-        )
-
-    content =
-        content:gsub(
-            "\r",
-            "\n"
-        )
-
-    local parsed = {}
-
-    --------------------------------------------------------
-    -- PARSE ALL SUBTITLE TIMINGS
-    --------------------------------------------------------
-
-    for start_text, stop_text in
-        content:gmatch(
-            "(%d+:%d+:%d+[,.]%d+)%s*%-%->%s*(%d+:%d+:%d+[,.]%d+)"
-        )
-    do
-
-        local start_time =
-            parse_time(start_text)
-
-        local stop_time =
-            parse_time(stop_text)
-
-        if start_time
-            and stop_time
-            and stop_time > start_time
-        then
-
-            parsed[#parsed + 1] = {
-                start = start_time,
-                stop = stop_time
-            }
-
-        end
-
-    end
-
-    --------------------------------------------------------
-    -- SORT
-    --------------------------------------------------------
-
-    table.sort(
-        parsed,
-        function(a, b)
-            return a.start < b.start
-        end
-    )
-
-    if #parsed == 0 then
-
-        mp.msg.error(
-            "SmartSpeed: NO SRT TIMINGS FOUND"
-        )
-
-        return false
-    end
-
-    subtitles = parsed
-
-    selected_srt = path
-
-    reset_dialogue_lock()
-
-    last_speed = nil
-
-    mp.msg.info(
-        "SmartSpeed: Loaded "
-        .. tostring(#subtitles)
-        .. " subtitles"
-    )
-
-    mp.msg.info(
-        string.format(
-            "SmartSpeed: HEAD = %.1f sec | TAIL = %.1f sec",
-            HEAD_TIME,
-            TAIL_TIME
-        )
-    )
-
-    return true
-
-end
-
-------------------------------------------------------------
--- FIND SELECTED EXTERNAL SRT
-------------------------------------------------------------
-
-local function get_selected_external_srt()
-
-    local tracks =
-        mp.get_property_native(
-            "track-list"
-        )
-
-    if type(tracks) ~= "table" then
-        return nil
-    end
-
-    for _, track in ipairs(tracks) do
-
-        if track.type == "sub"
-            and track.selected
-            and track["external-filename"]
-        then
-
-            local path =
-                track["external-filename"]
-
-            if tostring(path)
-                :lower()
-                :match("%.srt$")
-            then
-
-                return path
-
-            end
-
-        end
-
-    end
-
-    return nil
-
-end
-
-------------------------------------------------------------
--- FIND ACTIVE SUBTITLE
-------------------------------------------------------------
-
-local function find_active_subtitle(position)
-
-    for i = 1, #subtitles do
-
-        local sub = subtitles[i]
-
-        if position >= sub.start
-            and position < sub.stop
-        then
-
-            return i
-
-        end
-
-        if sub.start > position then
-            break
-        end
-
-    end
-
-    return nil
-
-end
-
-------------------------------------------------------------
--- FIND NEXT SUBTITLE
-------------------------------------------------------------
-
-local function find_next_subtitle(position)
-
-    for i = 1, #subtitles do
-
-        if subtitles[i].start > position then
-            return i
-        end
-
-    end
-
-    return nil
-
-end
-
-------------------------------------------------------------
--- FIND HEAD SUBTITLE
-------------------------------------------------------------
-
-local function find_head_subtitle(position)
-
-    for i = 1, #subtitles do
-
-        local sub =
-            subtitles[i]
-
-        local head_start =
-            sub.start - HEAD_TIME
-
-        if position >= head_start
-            and position < sub.start
-        then
-
-            return i
-
-        end
-
-        if head_start > position then
-            break
-        end
-
-    end
-
-    return nil
-
-end
-
-------------------------------------------------------------
--- FIND TAIL SUBTITLE
-------------------------------------------------------------
-
-local function find_tail_subtitle(position)
-
-    for i = 1, #subtitles do
-
-        local sub =
-            subtitles[i]
-
-        if position >= sub.stop
-            and position <=
-                sub.stop + TAIL_TIME
-        then
-
-            return i
-
-        end
-
-        if sub.start > position then
-            break
-        end
-
-    end
-
-    return nil
-
-end
-
-------------------------------------------------------------
--- LOCK DIALOGUE
-------------------------------------------------------------
-
 local function lock_dialogue(index)
-
-    if not subtitles[index] then
-        return
-    end
-
+    if not subtitles[index] then return end
     dialogue_locked = true
-
     locked_subtitle = index
-
     set_speed(DIALOGUE_SPEED)
-
 end
 
 ------------------------------------------------------------
@@ -426,483 +225,235 @@ end
 ------------------------------------------------------------
 
 local function update_speed()
-
-    --------------------------------------------------------
-    -- MANUAL 2X MODE
-    --------------------------------------------------------
+    tick = tick + 1
 
     if toggle_enabled then
-
         set_speed(TOGGLE_SPEED)
-
         return
-
     end
-
-    --------------------------------------------------------
-    -- NO SUBTITLES
-    --------------------------------------------------------
 
     if #subtitles == 0 then
-
         reset_dialogue_lock()
-
         set_speed(NORMAL_SPEED)
-
-        return
-
-    end
-
-    --------------------------------------------------------
-    -- CURRENT POSITION
-    --------------------------------------------------------
-
-    local position =
-        mp.get_property_number(
-            "time-pos"
-        )
-
-    if not position then
         return
     end
 
-    --------------------------------------------------------
-    -- DIALOGUE LOCK
-    --
-    -- Once 3x starts, stay 3x until:
-    --
-    -- subtitle.stop + TAIL_TIME
-    --------------------------------------------------------
+    if seeking then return end
+    if cached_paused then return end
 
-    if dialogue_locked
-        and locked_subtitle
-    then
+    local position = get_time_pos()
+    if not position then return end
 
-        local sub =
-            subtitles[locked_subtitle]
-
-        if sub then
-
-            local dialogue_end =
-                sub.stop + TAIL_TIME
-
-            if position < dialogue_end then
-
-                set_speed(
-                    DIALOGUE_SPEED
-                )
-
-                return
-
-            end
-
-        end
-
-        reset_dialogue_lock()
-
-    end
-
-    --------------------------------------------------------
-    -- 1. ACTIVE SUBTITLE
-    --------------------------------------------------------
-
-    local active =
-        find_active_subtitle(position)
-
-    if active then
-
-        lock_dialogue(active)
-
-        return
-
-    end
-
-    --------------------------------------------------------
-    -- 2. HEAD WINDOW
-    --
-    -- Example:
-    --
-    -- subtitle = 10:00
-    --
-    -- 09:58 -> 3x
-    -- 10:00 -> subtitle
-    --------------------------------------------------------
-
-    local head =
-        find_head_subtitle(position)
-
-    if head then
-
-        lock_dialogue(head)
-
-        return
-
-    end
-
-    --------------------------------------------------------
-    -- 3. TAIL WINDOW
-    --------------------------------------------------------
-
-    local tail =
-        find_tail_subtitle(position)
-
-    if tail then
-
-        lock_dialogue(tail)
-
-        return
-
-    end
-
-    --------------------------------------------------------
-    -- 4. NEXT SUBTITLE
-    --------------------------------------------------------
-
-    local next_index =
-        find_next_subtitle(position)
-
-    --------------------------------------------------------
-    -- NO MORE SUBTITLES
-    --------------------------------------------------------
-
-    if not next_index then
-
-        local last =
-            subtitles[#subtitles]
-
-        if position <=
-            last.stop + TAIL_TIME
-        then
-
-            lock_dialogue(
-                #subtitles
-            )
-
+    if dialogue_locked and locked_subtitle then
+        local sub = subtitles[locked_subtitle]
+        if sub and position < sub.stop + TAIL_TIME then
+            set_speed(DIALOGUE_SPEED)
             return
-
         end
+        reset_dialogue_lock()
+    end
 
-        set_speed(
-            SILENCE_SPEED
-        )
+    local active = find_active_subtitle(position)
+    if active then lock_dialogue(active); return end
 
+    local head = find_head_subtitle(position)
+    if head then lock_dialogue(head); return end
+
+    local tail = find_tail_subtitle(position)
+    if tail then lock_dialogue(tail); return end
+
+    local next_index = find_next_subtitle(position)
+    if not next_index then
+        local last = subtitles[#subtitles]
+        if position <= last.stop + TAIL_TIME then
+            lock_dialogue(#subtitles)
+            return
+        end
+        set_speed(SILENCE_SPEED)
         return
-
     end
 
-    --------------------------------------------------------
-    -- CALCULATE GAP
-    --------------------------------------------------------
-
-    local next_sub =
-        subtitles[next_index]
-
-    local previous_stop = 0
-
-    if next_index > 1 then
-
-        previous_stop =
-            subtitles[next_index - 1].stop
-
-    end
-
-    local gap =
-        next_sub.start -
-        previous_stop
-
-    --------------------------------------------------------
-    -- LONG SILENCE
-    --------------------------------------------------------
+    local next_sub  = subtitles[next_index]
+    local prev_stop = (next_index > 1) and subtitles[next_index - 1].stop or 0
+    local gap       = next_sub.start - prev_stop
 
     if gap > MIN_GAP then
-
-        set_speed(
-            SILENCE_SPEED
-        )
-
+        set_speed(SILENCE_SPEED)
     else
-
-        ----------------------------------------------------
-        -- SHORT GAP
-        ----------------------------------------------------
-
-        set_speed(
-            DIALOGUE_SPEED
-        )
-
+        set_speed(DIALOGUE_SPEED)
     end
-
 end
 
 ------------------------------------------------------------
--- B KEY = 2X TOGGLE
+-- TIMERS
 ------------------------------------------------------------
 
-local function toggle_two_x()
-
-    toggle_enabled =
-        not toggle_enabled
-
-    if toggle_enabled then
-
-        reset_dialogue_lock()
-
-        set_speed(TOGGLE_SPEED)
-
-        mp.osd_message(
-            "SmartSpeed: 2x ON",
-            1
-        )
-
-    else
-
-        last_speed = nil
-
-        mp.osd_message(
-            "SmartSpeed: AUTO",
-            1
-        )
-
-        update_speed()
-
-    end
-
+local function stop_timer()
+    if timer then timer:kill(); timer = nil end
 end
 
-------------------------------------------------------------
--- RELOAD SRT
-------------------------------------------------------------
-
-local function reload_srt(force)
-
-    local path =
-        get_selected_external_srt()
-
-    if not path then
-        return false
-    end
-
-    if force
-        or path ~= selected_srt
-    then
-
-        return load_srt(path)
-
-    end
-
-    return true
-
+local function start_timer()
+    stop_timer()
+    timer = mp.add_periodic_timer(CHECK_INTERVAL, update_speed)
 end
-
-------------------------------------------------------------
--- SCHEDULE RELOAD
-------------------------------------------------------------
-
-local function schedule_reload(force)
-
-    if reload_timer then
-
-        reload_timer:kill()
-
-        reload_timer = nil
-
-    end
-
-    reload_timer =
-        mp.add_timeout(
-            0.5,
-            function()
-
-                reload_timer = nil
-
-                if reload_srt(force) then
-
-                    reset_dialogue_lock()
-
-                    last_speed = nil
-
-                    update_speed()
-
-                end
-
-            end
-        )
-
-end
-
-------------------------------------------------------------
--- FILE LOADED
-------------------------------------------------------------
-
-mp.register_event(
-    "file-loaded",
-    function()
-
-        subtitles = {}
-
-        selected_srt = nil
-
-        reset_dialogue_lock()
-
-        last_speed = nil
-
-        toggle_enabled = false
-
-        set_speed(NORMAL_SPEED)
-
-        schedule_reload(true)
-
-        if timer then
-
-            timer:kill()
-
-            timer = nil
-
-        end
-
-        timer =
-            mp.add_periodic_timer(
-                CHECK_INTERVAL,
-                update_speed
-            )
-
-    end
-)
-
-------------------------------------------------------------
--- TIME POSITION OBSERVER
-------------------------------------------------------------
-
-mp.observe_property(
-    "time-pos",
-    "number",
-    function()
-
-        update_speed()
-
-    end
-)
 
 ------------------------------------------------------------
 -- SEEK
 ------------------------------------------------------------
 
-mp.register_event(
-    "seek",
-    function()
+local function on_seek()
+    seeking = true
+    reset_dialogue_lock()
 
-        reset_dialogue_lock()
+    if seek_timer then seek_timer:kill() end
+    seek_timer = mp.add_timeout(SEEK_TIMEOUT, function()
+        seek_timer = nil
+        seeking    = false
+    end)
+end
 
-        last_speed = nil
-
-        update_speed()
-
-    end
-)
-
-------------------------------------------------------------
--- SUBTITLE TRACK CHANGE
-------------------------------------------------------------
-
-mp.observe_property(
-    "sid",
-    "native",
-    function()
-
-        reset_dialogue_lock()
-
-        schedule_reload(true)
-
-    end
-)
+local function on_playback_restart()
+    if seek_timer then seek_timer:kill(); seek_timer = nil end
+    seeking          = false
+    last_change_tick = -1000
+    update_speed()
+end
 
 ------------------------------------------------------------
--- TRACK LIST CHANGE
+-- SRT RELOAD
 ------------------------------------------------------------
 
-mp.observe_property(
-    "track-list/count",
-    "native",
-    function()
+local function get_selected_external_srt()
+    local tracks = mp.get_property_native("track-list")
+    if type(tracks) ~= "table" then return nil end
 
-        schedule_reload(true)
-
-    end
-)
-
-------------------------------------------------------------
--- END FILE
-------------------------------------------------------------
-
-mp.register_event(
-    "end-file",
-    function()
-
-        if timer then
-
-            timer:kill()
-
-            timer = nil
-
+    for _, track in ipairs(tracks) do
+        if track.type == "sub"
+            and track.selected
+            and track["external-filename"]
+        then
+            local path = track["external-filename"]
+            if tostring(path):lower():match("%.srt$") then
+                return path
+            end
         end
-
-        if reload_timer then
-
-            reload_timer:kill()
-
-            reload_timer = nil
-
-        end
-
-        subtitles = {}
-
-        selected_srt = nil
-
-        reset_dialogue_lock()
-
-        toggle_enabled = false
-
-        last_speed = nil
-
-        set_speed(NORMAL_SPEED)
-
     end
-)
+    return nil
+end
+
+local function reload_srt(force)
+    local path = get_selected_external_srt()
+    if not path then return false end
+    if force or path ~= selected_srt then
+        return load_srt(path)
+    end
+    return true
+end
+
+local function schedule_reload(force)
+    if reload_timer then
+        reload_timer:kill()
+        reload_timer = nil
+    end
+    pending_reload = true
+
+    reload_timer = mp.add_timeout(0.5, function()
+        reload_timer   = nil
+        pending_reload = false
+
+        if reload_srt(force) then
+            reset_dialogue_lock()
+            last_speed       = nil
+            last_change_tick = -1000
+            update_speed()
+        end
+    end)
+end
 
 ------------------------------------------------------------
--- B KEY
+-- 2X TOGGLE (B KEY)
 ------------------------------------------------------------
 
-mp.add_key_binding(
-    "b",
-    "toggle-2x",
-    toggle_two_x
-)
+local function toggle_two_x()
+    toggle_enabled = not toggle_enabled
+    reset_dialogue_lock()
+    last_speed       = nil
+    last_change_tick = -1000
+
+    if toggle_enabled then
+        set_speed(TOGGLE_SPEED)
+        mp.osd_message("SmartSpeed: 2x ON", 1)
+    else
+        mp.osd_message("SmartSpeed: AUTO", 1)
+    end
+end
+
+------------------------------------------------------------
+-- EVENTS
+------------------------------------------------------------
+
+mp.register_event("file-loaded", function()
+    seeking = false
+    if seek_timer then seek_timer:kill(); seek_timer = nil end
+
+    subtitles        = {}
+    selected_srt     = nil
+    toggle_enabled   = false
+    reset_dialogue_lock()
+    last_speed       = nil
+    last_change_tick = -1000
+
+    set_speed(NORMAL_SPEED)
+    schedule_reload(true)
+    start_timer()
+end)
+
+mp.register_event("seek", on_seek)
+mp.register_event("playback-restart", on_playback_restart)
+
+mp.register_event("end-file", function()
+    stop_timer()
+
+    if reload_timer then reload_timer:kill(); reload_timer = nil end
+    if seek_timer   then seek_timer:kill();   seek_timer   = nil end
+
+    pending_reload = false
+    seeking        = false
+    subtitles      = {}
+    selected_srt   = nil
+    toggle_enabled = false
+    reset_dialogue_lock()
+    last_speed       = nil
+    last_change_tick = -1000
+
+    set_speed(NORMAL_SPEED)
+end)
+
+mp.observe_property("sid", "native", function()
+    reset_dialogue_lock()
+    schedule_reload(true)
+end)
+
+mp.observe_property("track-list/count", "native", function()
+    if not pending_reload then
+        schedule_reload(true)
+    end
+end)
+
+mp.observe_property("pause", "bool", function(_, v)
+    cached_paused = v or false
+end)
+
+mp.add_key_binding("b", "toggle-2x", toggle_two_x)
 
 ------------------------------------------------------------
 -- STARTUP
 ------------------------------------------------------------
 
-mp.msg.info(
-    "SmartSpeed: LOADED"
-)
+cached_paused = mp.get_property_bool("pause", false)
 
-mp.msg.info(
-    "SmartSpeed: 3x dialogue"
-)
-
-mp.msg.info(
-    "SmartSpeed: 8x silence"
-)
-
-mp.msg.info(
-    "SmartSpeed: HEAD = 2.0 seconds"
-)
-
-mp.msg.info(
-    "SmartSpeed: TAIL = 1.0 second"
-)
-
-mp.msg.info(
-    "SmartSpeed: B = 2x toggle"
-)
+mp.msg.info("SmartSpeed: LOADED")
+mp.msg.info(string.format(
+    "SmartSpeed: %.1fx dialogue | %.1fx silence | HEAD=%.1fs TAIL=%.1fs | cooldown=%d ticks",
+    DIALOGUE_SPEED, SILENCE_SPEED, HEAD_TIME, TAIL_TIME, COOLDOWN_TICKS
+))
