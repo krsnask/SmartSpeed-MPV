@@ -4,27 +4,25 @@ local mp = require "mp"
 -- SETTINGS
 ------------------------------------------------------------
 
-local NORMAL_SPEED         = 1.0
-local DIALOGUE_SPEED       = 3.0
-local SILENCE_SPEED        = 6.0   -- 8.0 only if cache config is added
-local MANUAL_SPEED         = 2.0
+local NORMAL_SPEED      = 1.0
+local DIALOGUE_SPEED    = 3.0
+local SILENCE_SPEED     = 8.0   -- change to 6.0 only if 8x still stutters
+local MANUAL_SPEED      = 2.0
 
-local HEAD_TIME            = 2.0   -- 3x starts this many sec before subtitle
-local TAIL_TIME            = 1.0   -- 3x holds this many sec after subtitle
-local MIN_GAP              = 5.0   -- silence speed only if full gap > this
+local HEAD_TIME         = 1.5   -- 3x starts this many sec before subtitle
+local TAIL_TIME         = 1.0   -- 3x holds this many sec after subtitle
+local MIN_GAP           = 5.0   -- silence speed only if full gap > this
 
-local CHECK_INTERVAL       = 0.02  -- 50 Hz
-local SPEED_COOLDOWN       = 0.10  -- min time between auto speed writes
-local COOLDOWN_TICKS       = math.max(1, math.ceil(SPEED_COOLDOWN / CHECK_INTERVAL))
+local CHECK_INTERVAL    = 0.02  -- 50 Hz polling
+local SPEED_COOLDOWN    = 0.10  -- min time between auto speed changes
+local COOLDOWN_TICKS    = math.max(1, math.ceil(SPEED_COOLDOWN / CHECK_INTERVAL))
 
-local SEEK_TIMEOUT         = 1.0
-local RELOAD_DELAY         = 0.30
+local SEEK_TIMEOUT      = 1.0
+local RELOAD_DELAY      = 0.30
 
-local MANUAL_STEP          = 0.5
-local MIN_MANUAL_SPEED     = 0.5
-local MAX_MANUAL_SPEED     = 16.0
-
-local DEBUG                = false
+local MANUAL_STEP       = 0.5
+local MIN_MANUAL_SPEED  = 0.5
+local MAX_MANUAL_SPEED  = 16.0
 
 ------------------------------------------------------------
 -- STATE
@@ -53,12 +51,6 @@ local last_change_tick     = -1000
 ------------------------------------------------------------
 -- HELPERS
 ------------------------------------------------------------
-
-local function log(fmt, ...)
-    if DEBUG then
-        mp.msg.info(string.format(fmt, ...))
-    end
-end
 
 local function fmt_speed(v)
     local s = string.format("%.2f", v)
@@ -92,7 +84,6 @@ local function set_speed(speed, force)
 
     mp.set_property_number("speed", speed)
     last_change_tick = tick
-    log("SmartSpeed: speed -> %.2fx", speed)
 end
 
 local function reset_dialogue_lock()
@@ -171,7 +162,6 @@ local function load_srt(path)
         return a.start < b.start
     end)
 
-    -- Merge overlapping/touching intervals instead of dropping them.
     local clean = {}
 
     for _, item in ipairs(parsed) do
@@ -389,7 +379,6 @@ update_speed = function()
         return
     end
 
-    -- Hold 3x until locked subtitle stop + TAIL_TIME.
     if dialogue_locked and locked_subtitle then
         local locked = subtitles[locked_subtitle]
 
@@ -421,13 +410,11 @@ update_speed = function()
 
     local next_index = find_next_subtitle(position)
 
-    -- After the final subtitle's tail: silence speed.
     if not next_index then
         set_speed(SILENCE_SPEED, false)
         return
     end
 
-    -- Before the first subtitle: long intro uses silence speed.
     if next_index == 1 then
         local intro_gap = subtitles[1].start - position
         if intro_gap > MIN_GAP then
@@ -607,12 +594,10 @@ end)
 -- KEY BINDINGS
 ------------------------------------------------------------
 
-local bind = mp.add_forced_key_binding or mp.add_key_binding
-
-bind("b",  "smartspeed-toggle-manual", toggle_manual_mode)
-bind("]",  "smartspeed-speed-up",   function() adjust_manual_speed( MANUAL_STEP) end)
-bind("[",  "smartspeed-speed-down", function() adjust_manual_speed(-MANUAL_STEP) end)
-bind("BS", "smartspeed-speed-1x",   function() set_manual_speed(1.0) end)
+mp.add_key_binding("b",  "smartspeed-toggle-manual", toggle_manual_mode)
+mp.add_key_binding("]",  "smartspeed-speed-up",   function() adjust_manual_speed( MANUAL_STEP) end)
+mp.add_key_binding("[",  "smartspeed-speed-down", function() adjust_manual_speed(-MANUAL_STEP) end)
+mp.add_key_binding("BS", "smartspeed-speed-1x",   function() set_manual_speed(1.0) end)
 
 ------------------------------------------------------------
 -- STARTUP
