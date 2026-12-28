@@ -1,94 +1,232 @@
+```markdown
 # SmartSpeed MPV
 
-Hi everyone! 🚀 I built **SmartSpeed MPV**, a lightweight Lua script for the [MPV video player](https://mpv.io/) that automatically changes movie playback speed based on the timing gaps in a selected external `.srt` subtitle file.
-
-The goal is simple: move through long sections without dialogue more quickly while keeping dialogue easier to follow.
-
-## Features
+A lightweight Lua script for [mpv](https://mpv.io/) that automatically changes playback speed based on the timing gaps in an external `.srt` subtitle file.
 
 - 🗣️ **Dialogue speed:** 3×
-- ⏩ **Long subtitle gaps:** 6× by default when the gap between subtitles is longer than 5 seconds
-- ⏱️ **Dialogue head protection:** switches to 3× one second before a subtitle starts
-- ⏱️ **Dialogue tail protection:** keeps 3× for one second after a subtitle ends
-- 🎬 **Manual override:** press **B** to enter manual mode at 2×; press **B** again to return to Auto mode
-- ⏩ **Manual speed controls:** while in manual mode, use MPV's **[** and **]** keys to adjust speed and **Backspace** to reset to 1×
-- 📄 **External subtitles:** uses the selected external `.srt` subtitle track
-- ⚡ **Easy to use:** load a video in MPV, then load and select its external `.srt` file
-- ⚙️ **Customizable:** change playback speeds and timing windows directly in the Lua script
+- ⏩ **Long subtitle gaps (no dialogue):** 8×
+- 🎬 **Manual override:** Press `B` to toggle 2× speed; use `[` / `]` to adjust manual speed; `Backspace` for 1×
+- ⚡ **Smooth transitions:** Guarded against seeks, pauses, cache stalls, and rapid speed flapping
+- ⚙️ **Customizable:** Speeds and timing windows can be changed directly in `smart_speed.lua`
+
+---
 
 ## How it works
 
-SmartSpeed reads the start and end timestamps from the selected external SRT file. It uses those timestamps to identify dialogue intervals and the gaps between them, then selects the appropriate playback speed.
+The script reads timestamps from the currently selected **external `.srt`** subtitle track and calculates the gaps between subtitles:
 
-- Before a subtitle starts, SmartSpeed switches to 3× within the configured head window.
-- During a subtitle and its tail window, playback stays at 3×.
-- When the gap between subtitles is longer than the configured minimum, playback switches to the silence speed (6× by default).
-- Before the next subtitle, playback returns to 3×.
+- Active dialogue / head & tail protection → **3×**
+- Gaps longer than 5 seconds → **8×**
+- Manual `B` mode → **2×** (adjustable)
 
-Overlapping subtitle timings are merged so that overlapping intervals are not simply discarded. Playback speed updates are paused while MPV is paused or seeking.
-
-🔗 **GitHub:** https://github.com/krsnask/SmartSpeed-MPV
-
-Feedback, bug reports, and suggestions are welcome! 🙌
+The goal is simple: skip dead air at high speed while keeping dialogue comfortable to read and follow.
 
 ---
 
 ## Requirements
 
-- [MPV media player](https://mpv.io/installation/)
-- An external `.srt` subtitle file
-- The SmartSpeed Lua script
+- [mpv media player](https://mpv.io/installation/)
+- **Windows (recommended):** Latest 64-bit build from [zhongfly/mpv-winbuild Releases](https://github.com/zhongfly/mpv-winbuild/releases) — download `mpv-x86_64-*.7z`
+- An **external `.srt`** subtitle file
+- `smart_speed.lua`
+- `mpv.conf` (included in this repo)
 
-> **Important:** SmartSpeed requires a selected external `.srt` subtitle track. Embedded/internal subtitles are not used for timing. A separate `mpv.conf` file is not required.
+> [!IMPORTANT]
+> Embedded/internal subtitles inside the video file are **not supported**. The selected subtitle track must be an external `.srt` file.
 
-## Installation on Windows
+---
 
-1. Download `SmartSpeed-MPV-Best.lua`.
-2. Press **Win + R**, enter the following path, and press Enter:
+## Installation (Windows)
+
+### 0. Get the recommended mpv build
+For smooth 8× playback without stuttering, use the latest development build:
+1. Go to **[zhongfly/mpv-winbuild Releases](https://github.com/zhongfly/mpv-winbuild/releases)**.
+2. Under the latest release, download **`mpv-x86_64-*.7z`** (for 64-bit Windows).
+3. Extract it and use that `mpv.exe`.
+
+### 1. Install `smart_speed.lua`
+1. Download `smart_speed.lua` from this repo.
+2. Press `Win + R`, paste the path below, and press Enter:
 
    ```text
    %APPDATA%\mpv\scripts
    ```
 
-3. If the `scripts` folder does not exist, create it.
-4. Copy `SmartSpeed-MPV-Best.lua` into the `scripts` folder. You can rename it to `smartspeed.lua` if you prefer.
-5. Restart MPV.
+3. Create the `scripts` folder if it does not exist.
+4. Copy `smart_speed.lua` into it.
+5. Make sure the file is named `smart_speed.lua` (not `smart_speed.lua.txt`).
+
+Final path:
+
+```text
+C:\Users\YourName\AppData\Roaming\mpv\scripts\smart_speed.lua
+```
+
+### 2. Install `mpv.conf`
+Copy the included `mpv.conf` into:
+
+```text
+C:\Users\YourName\AppData\Roaming\mpv\mpv.conf
+```
+
+Recommended contents:
+
+```ini
+# Cache — prevents 8x buffer underrun / stutter
+demuxer-max-bytes=200M
+demuxer-max-back-bytes=50M
+demuxer-readahead-secs=60
+
+# Smooth speed changes with normal voice pitch
+audio-pitch-correction=yes
+af=scaletempo2
+audio-buffer=0.1
+video-sync=audio
+```
+
+> Do **not** use `audio-pitch-correction=no` — that causes high-pitched voices at 3× / 8×.
+
+---
+
+## Installation (Linux / macOS)
+
+Copy files to:
+
+```text
+~/.config/mpv/mpv.conf
+~/.config/mpv/scripts/smart_speed.lua
+```
+
+Restart mpv after installing.
+
+---
+
+## Subtitle setup
+
+You do **not** need to drag-and-drop the `.srt` every time if it is already next to the video or loaded in mpv.
+
+### Option A — Automatic (recommended)
+Place the video and `.srt` in the same folder with the **same base name**:
+
+```text
+Movie.mkv
+Movie.srt
+```
+
+Open `Movie.mkv` in mpv. The `.srt` loads automatically — just confirm the **external `.srt` track** is selected.
+
+### Option B — Select the subtitle track manually
+If the `.srt` is already in the folder or loaded in mpv:
+
+1. Open the video in mpv.
+2. Right-click → **Subtitle**, or open the subtitle track menu (`Ctrl + Shift + S` / cycle with `j`).
+3. Select the **external `.srt` track**.
+
+SmartSpeed automatically follows whichever external `.srt` track is currently selected. **No drag-and-drop required.**
+
+---
 
 ## Usage
 
-1. Open a video in MPV.
-2. Load its external `.srt` subtitle file.
-3. Make sure the external SRT track is selected/enabled.
-4. SmartSpeed will automatically control playback speed.
-5. Press **B** to enter manual mode at 2×. While in manual mode, use **[** and **]** to adjust playback speed or **Backspace** to reset to 1×. Press **B** again to resume Auto mode.
+1. Open the video in mpv.
+2. Make sure the **external `.srt` subtitle track** is selected.
+3. SmartSpeed starts automatically.
 
-## Customize
+| Condition | Speed |
+| --- | ---: |
+| Dialogue / active subtitle | 3× |
+| Head protection (`1.5s` before subtitle) | 3× |
+| Tail protection (`1.0s` after subtitle) | 3× |
+| Subtitle gap longer than `5s` | 8× |
+| Manual mode (`B`) | 2× |
+| Manual adjust (`[` / `]`) | 0.5× – 16× |
+| Backspace | 1× |
+| No external `.srt` selected | 1× |
 
-Open the Lua file in a text editor and edit the settings near the top:
+---
+
+## Controls
+
+| Key | Action |
+| --- | --- |
+| `B` | Toggle manual 2× mode ON / OFF |
+| `]` | Enter manual mode and increase speed by `0.5×` |
+| `[` | Enter manual mode and decrease speed by `0.5×` |
+| `Backspace` | Manual mode at `1×` |
+
+Press `B` again to return to automatic SmartSpeed.
+
+---
+
+## Configuration
+
+Edit the values near the top of `smart_speed.lua`:
 
 ```lua
-local NORMAL_SPEED   = 1.0
-local DIALOGUE_SPEED = 3.0
-local SILENCE_SPEED  = 6.0
-local MANUAL_SPEED   = 2.0
+local NORMAL_SPEED      = 1.0
+local DIALOGUE_SPEED    = 3.0
+local SILENCE_SPEED     = 8.0   -- use 6.0 if your system stutters at 8x
+local MANUAL_SPEED      = 2.0
 
-local HEAD_TIME      = 1.0
-local TAIL_TIME      = 1.0
-local MIN_GAP        = 5.0
-local CHECK_INTERVAL = 0.05
+local HEAD_TIME         = 1.5   -- 3x starts this many sec before subtitle
+local TAIL_TIME         = 1.0   -- 3x holds this many sec after subtitle
+local MIN_GAP           = 5.0   -- silence speed only if full gap > this
+local CHECK_INTERVAL    = 0.02
 ```
 
-To use 8× during long subtitle gaps, change `SILENCE_SPEED = 6.0` to `SILENCE_SPEED = 8.0`. Higher playback speeds may cause dropped frames or audio/video glitches depending on the video, codec, and computer.
+| Setting | Purpose |
+| --- | --- |
+| `NORMAL_SPEED` | Speed when no external SRT is selected |
+| `DIALOGUE_SPEED` | Speed during dialogue |
+| `SILENCE_SPEED` | Speed during long subtitle gaps |
+| `MANUAL_SPEED` | Default speed for `B` manual toggle |
+| `HEAD_TIME` | Seconds before a subtitle to switch to dialogue speed |
+| `TAIL_TIME` | Seconds after a subtitle to keep dialogue speed |
+| `MIN_GAP` | Minimum full gap required to use silence speed |
+| `CHECK_INTERVAL` | How often playback position is checked |
+
+---
+
+## Troubleshooting
+
+### Playback stays at 1×
+- Confirm an **external `.srt`** track is selected.
+- Verify the subtitle file contains valid SRT timestamps.
+- Make sure the file ends in `.srt`, not `.txt` or `.ass`.
+- Restart mpv after changing scripts or config.
+
+### 8× stutters or freezes briefly
+- Use the included `mpv.conf` (cache settings are essential for 8×).
+- Update mpv to the latest build from **[zhongfly/mpv-winbuild Releases](https://github.com/zhongfly/mpv-winbuild/releases)**.
+- If needed, lower `SILENCE_SPEED` in `smart_speed.lua` from `8.0` to `6.0`.
+
+### Voices sound high-pitched
+- In `mpv.conf`, ensure:
+  ```ini
+  audio-pitch-correction=yes
+  af=scaletempo2
+  ```
+- Remove any `audio-pitch-correction=no` line.
+
+### Manual speed keys don’t work
+- Press `B` first to enter manual mode, or use `[` / `]` / `Backspace` directly.
+- Check `input.conf` for conflicting key bindings.
+
+### Speed changes at the wrong time
+- The script follows subtitle timestamps. Use an `.srt` that matches your video release.
+
+---
 
 ## Notes
 
-- SmartSpeed uses only the **selected external `.srt` subtitle track**.
-- If no external SRT is selected or the file cannot be loaded, playback returns to normal 1× speed.
-- MPV's **[**, **]**, and **Backspace** key bindings remain available while manual mode is active.
-- No separate `mpv.conf` file is needed. Keep your existing MPV configuration.
+- Subtitle gaps are treated as silence; the script does not analyse audio.
+- Action scenes without subtitles may play at 8×.
+- Embedded subtitles are ignored by design; only external `.srt` tracks are supported.
+- SmartSpeed resets to `1×` when playback ends or no external `.srt` is selected.
 
-## Feedback
+---
 
-Feedback, bug reports, and suggestions are welcome.
+## Project
 
-GitHub: https://github.com/krsnask/SmartSpeed-MPV
+GitHub: [krsnask/SmartSpeed-MPV](https://github.com/krsnask/SmartSpeed-MPV)
+```
