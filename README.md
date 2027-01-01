@@ -5,7 +5,7 @@ A lightweight Lua script for [mpv](https://mpv.io/) that automatically changes p
 
 - 🗣️ **Dialogue speed:** 3×
 - ⏩ **Long subtitle gaps (no dialogue):** 8×
-- 🎬 **Manual override:** Press `B` to toggle 2× speed; use `[` / `]` to adjust manual speed; `Backspace` for 1×
+- 🎬 **Manual override:** Press `B` to toggle 2× speed; use `[` / `]` to adjust manual speed when action scenes; `Backspace` for 1×
 - ⚡ **Smooth transitions:** Guarded against seeks, pauses, cache stalls, and rapid speed flapping
 - ⚙️ **Customizable:** Speeds and timing windows can be changed directly in `smart_speed.lua`
 
@@ -220,7 +220,7 @@ local CHECK_INTERVAL    = 0.02
 ## Notes
 
 - Subtitle gaps are treated as silence; the script does not analyse audio.
-- Action scenes without subtitles may play at 8×.
+- Action scenes without subtitles may play at 8× use B for 2×.
 - Embedded subtitles are ignored by design; only external `.srt` tracks are supported.
 - SmartSpeed resets to `1×` when playback ends or no external `.srt` is selected.
 
